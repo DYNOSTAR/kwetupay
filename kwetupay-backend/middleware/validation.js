@@ -26,7 +26,7 @@ const validateUserRegistration = (req, res, next) => {
 };
 
 const validatePropertyCreation = (req, res, next) => {
-  const { title, description, property_type, rent_amount, address, city } = req.body;
+  const { title, property_type, rent_amount, address, city } = req.body;
 
   if (!title || !property_type || !rent_amount || !address || !city) {
     return res.status(400).json({
@@ -35,7 +35,7 @@ const validatePropertyCreation = (req, res, next) => {
     });
   }
 
-  if (rent_amount <= 0) {
+  if (Number(rent_amount) <= 0) {
     return res.status(400).json({
       status: 'error',
       message: 'Rent amount must be positive'
@@ -45,11 +45,6 @@ const validatePropertyCreation = (req, res, next) => {
   next();
 };
 
-module.exports = {
-  validateUserRegistration,
-  validatePropertyCreation
-};
-// Add this validation function
 const validateBookingCreation = (req, res, next) => {
   const { property_id, start_date, end_date } = req.body;
 
@@ -63,6 +58,13 @@ const validateBookingCreation = (req, res, next) => {
   const startDate = new Date(start_date);
   const endDate = new Date(end_date);
   
+  if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Invalid date format'
+    });
+  }
+
   if (startDate >= endDate) {
     return res.status(400).json({
       status: 'error',
@@ -80,7 +82,6 @@ const validateBookingCreation = (req, res, next) => {
   next();
 };
 
-// Export the new validation
 module.exports = {
   validateUserRegistration,
   validatePropertyCreation,

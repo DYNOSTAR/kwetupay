@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "eslint-plugin-react-hooks": "^6.1.1"
+  }
+}

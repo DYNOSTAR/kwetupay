@@ -1,74 +1,134 @@
 const express = require('express');
 const cors = require('cors');
-const helmet = require('helmet');
-const morgan = require('morgan');
+const path = require('path');
+const paymentRoutes = require('./routes/payments');
+const maintenanceRoutes = require('./routes/maintenance');
 require('dotenv').config();
 
-const { pool } = require('./config/database');
+// Database configuration
+const { pool, query } = require('./config/database');
+
+// Socket.io configuration
+const { initializeSocket } = require('./services/socketService');
+
+const app = express();
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use('/api/payments', paymentRoutes);
+app.use('/api/maintenance', maintenanceRoutes);
+
+// Serve static files from uploads directory
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+// Test database connection on startup
+const testDatabaseConnection = async () => {
+  try {
+    const result = await query('SELECT NOW()');
+    console.log('✅ Connected to PostgreSQL database');
+    console.log(`📊 Database: ${process.env.DB_NAME}`);
+  } catch (error) {
+    console.error('❌ Database connection failed:', error);
+    process.exit(1);
+  }
+};
 
 // Import routes
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
 const propertyRoutes = require('./routes/properties');
+const bookingRoutes = require('./routes/bookings');
+const tenantRoutes = require('./routes/tenants');
+const messageRoutes = require('./routes/messages');
+const leaseRoutes = require('./routes/leases');
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+// Use routes
+app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
+app.use('/api/properties', propertyRoutes);
+app.use('/api/bookings', bookingRoutes);
+app.use('/api/tenants', tenantRoutes);
+app.use('/api/messages', messageRoutes);
+app.use('/api/leases', leaseRoutes);
 
-// Middleware
-app.use(helmet()); // Security headers
-app.use(cors()); // Enable CORS
-app.use(morgan('combined')); // Logging
-app.use(express.json({ limit: '10mb' })); // Parse JSON bodies
-app.use(express.urlencoded({ extended: true })); // Parse URL-encoded bodies
-
-// Health check route
+// Basic health check route
 app.get('/api/health', async (req, res) => {
   try {
     // Test database connection
-    await pool.query('SELECT NOW()');
-    res.status(200).json({
-      status: 'success',
-      message: '🚀 Kwetupay API is running successfully!',
+    await query('SELECT 1');
+    res.json({ 
+      status: 'OK', 
+      message: 'Server and database are running',
       timestamp: new Date().toISOString(),
-      database: 'Connected ✅'
+      database: 'Connected'
     });
   } catch (error) {
     res.status(500).json({
-      status: 'error',
+      status: 'ERROR',
       message: 'Database connection failed',
-      error: error.message
+      timestamp: new Date().toISOString(),
+      database: 'Disconnected'
     });
   }
 });
 
-// API Routes
-app.use('/api/auth', authRoutes);
-app.use('/api/users', userRoutes);
-app.use('/api/properties', propertyRoutes);
-
-// 404 handler
-app.use((req, res) => {
-  res.status(404).json({
-    status: 'error',
-    message: `Route ${req.originalUrl} not found`
+// Root route
+app.get('/', (req, res) => {
+  res.json({ 
+    message: 'Kwetupay API Server',
+    version: '1.0.0',
+    database: 'PostgreSQL'
   });
 });
 
-// Global error handler
-app.use((err, req, res, next) => {
-  console.error('🔥 Error:', err.stack);
+// Error handling middleware
+app.use((error, req, res, next) => {
+  console.error('Error:', error);
   res.status(500).json({
     status: 'error',
-    message: 'Something went wrong!',
-    ...(process.env.NODE_ENV === 'development' && { error: err.message })
+    message: 'Internal server error'
   });
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`🎯 Kwetupay Server running on port ${PORT}`);
-  console.log(`📍 Environment: ${process.env.NODE_ENV}`);
-  console.log(`🌐 Health check: http://localhost:${PORT}/api/health`);
+// 404 handler
+app.use('*', (req, res) => {
+  res.status(404).json({
+    status: 'error',
+    message: 'Route not found'
+  });
 });
 
-module.exports = app;
+const PORT = process.env.PORT || 5000;
+
+// Start server after testing database connection
+const startServer = async () => {
+  try {
+    await testDatabaseConnection();
+    
+    const server = app.listen(PORT, () => {
+      console.log(`🚀 Server running on port ${PORT}`);
+      console.log(`📱 API available at http://localhost:${PORT}/api`);
+      console.log(`🏥 Health check: http://localhost:${PORT}/api/health`);
+    });
+
+    // Initialize Socket.io with the server
+    initializeSocket(server);
+    console.log('🔌 Socket.io server initialized');
+
+  } catch (error) {
+    console.error('❌ Failed to start server:', error);
+    process.exit(1);
+  }
+};
+
+startServer();
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+  console.log('\n🛑 Shutting down server...');
+  await pool.end();
+  console.log('✅ Database connections closed');
+  process.exit(0);
+});
