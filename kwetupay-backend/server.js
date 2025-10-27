@@ -3,6 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const paymentRoutes = require('./routes/payments');
 const maintenanceRoutes = require('./routes/maintenance');
+app.use('/api/admin', require('./routes/admin'));
 require('dotenv').config();
 
 // Database configuration
