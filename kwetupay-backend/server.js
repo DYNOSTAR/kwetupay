@@ -1,9 +1,6 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const paymentRoutes = require('./routes/payments');
-const maintenanceRoutes = require('./routes/maintenance');
-app.use('/api/admin', require('./routes/admin'));
 require('dotenv').config();
 
 // Database configuration
@@ -18,8 +15,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use('/api/payments', paymentRoutes);
-app.use('/api/maintenance', maintenanceRoutes);
+
 
 // Serve static files from uploads directory
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
@@ -38,21 +34,30 @@ const testDatabaseConnection = async () => {
 
 // Import routes
 const authRoutes = require('./routes/auth');
-const userRoutes = require('./routes/users');
+//const userRoutes = require('./routes/users');
 const propertyRoutes = require('./routes/properties');
 const bookingRoutes = require('./routes/bookings');
 const tenantRoutes = require('./routes/tenants');
 const messageRoutes = require('./routes/messages');
 const leaseRoutes = require('./routes/leases');
+const paymentRoutes = require('./routes/payments');
+const maintenanceRoutes = require('./routes/maintenance');
+const unitRoutes = require('./routes/units');
 
-// Use routes
+// Use routes - ALL routes must be after app initialization
 app.use('/api/auth', authRoutes);
-app.use('/api/users', userRoutes);
+//app.use('/api/users', userRoutes);
 app.use('/api/properties', propertyRoutes);
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/tenants', tenantRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/leases', leaseRoutes);
+app.use('/api/payments', paymentRoutes);
+app.use('/api/maintenance', maintenanceRoutes);
+app.use('/api/units', unitRoutes);
+
+// ✅ ADMIN ROUTE - MOVED HERE AFTER app IS INITIALIZED
+app.use('/api/admin', require('./routes/admin'));
 
 // Basic health check route
 app.get('/api/health', async (req, res) => {

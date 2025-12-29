@@ -91,6 +91,148 @@ const getAvailableProperties = async (req, res) => {
 };
 
 /**
+ * 🏘️ Get all available properties WITH their available units (FOR TENANTS)
+ */
+const getAvailablePropertiesWithUnits = async (req, res) => {
+  try {
+    const { city, min_price, max_price, property_type } = req.query;
+
+    let baseQuery = `
+      SELECT 
+        p.property_id, p.landlord_id, p.title, p.description, p.property_type, 
+        p.rent_amount, p.currency, p.bedrooms, p.bathrooms, p.area_sqft,
+        p.address, p.city, p.neighborhood, p.latitude, p.longitude, 
+        p.amenities, p.images, p.is_available, p.created_at,
+        u.first_name AS landlord_name, u.phone_number AS landlord_phone,
+        u.email AS landlord_email,
+        COUNT(pu.unit_id) as total_units,
+        COUNT(CASE WHEN pu.status = 'available' THEN 1 END) as available_units
+      FROM properties p
+      JOIN users u ON p.landlord_id = u.user_id
+      LEFT JOIN property_units pu ON p.property_id = pu.property_id
+      WHERE p.is_available = true
+    `;
+
+    const queryParams = [];
+    let paramCount = 0;
+
+    if (city) {
+      paramCount++;
+      baseQuery += ` AND p.city ILIKE $${paramCount}`;
+      queryParams.push(`%${city}%`);
+    }
+
+    if (property_type) {
+      paramCount++;
+      baseQuery += ` AND p.property_type = $${paramCount}`;
+      queryParams.push(property_type);
+    }
+
+    if (min_price) {
+      paramCount++;
+      baseQuery += ` AND p.rent_amount >= $${paramCount}`;
+      queryParams.push(parseFloat(min_price));
+    }
+
+    if (max_price) {
+      paramCount++;
+      baseQuery += ` AND p.rent_amount <= $${paramCount}`;
+      queryParams.push(parseFloat(max_price));
+    }
+
+    baseQuery += ' GROUP BY p.property_id, u.user_id ORDER BY p.created_at DESC';
+
+    const result = await query(baseQuery, queryParams);
+
+    const properties = result.rows.map((property) => ({
+      ...property,
+      amenities: safeJSON(property.amenities),
+      images: safeJSON(property.images)
+    }));
+
+    res.json({
+      status: 'success',
+      data: {
+        properties,
+        count: properties.length
+      }
+    });
+  } catch (error) {
+    console.error('Properties with units fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Internal server error fetching properties with units'
+    });
+  }
+};
+
+/**
+ * 🏠 Get available units for a specific property
+ */
+const getAvailableUnitsByProperty = async (req, res) => {
+  try {
+    const { propertyId } = req.params;
+
+    // Get property basic info
+    const propertyResult = await query(
+      `
+      SELECT 
+        p.property_id, p.title, p.property_type, p.address, p.city,
+        u.first_name AS landlord_name, u.phone_number AS landlord_phone
+      FROM properties p
+      JOIN users u ON p.landlord_id = u.user_id
+      WHERE p.property_id = $1 AND p.is_available = true
+      `,
+      [propertyId]
+    );
+
+    if (propertyResult.rows.length === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Property not found or not available'
+      });
+    }
+
+    // Get available units for this property
+    const unitsResult = await query(
+      `
+      SELECT 
+        unit_id, unit_number, unit_type, rent_amount, currency,
+        bedrooms, bathrooms, area_sqft, specifications, amenities,
+        status, created_at
+      FROM property_units 
+      WHERE property_id = $1 
+        AND status = 'available'
+        AND is_active = true
+      ORDER BY unit_number
+      `,
+      [propertyId]
+    );
+
+    const units = unitsResult.rows.map(unit => ({
+      ...unit,
+      specifications: safeJSON(unit.specifications),
+      amenities: safeJSON(unit.amenities)
+    }));
+
+    res.json({
+      status: 'success',
+      data: {
+        property: propertyResult.rows[0],
+        units: units,
+        units_count: units.length
+      }
+    });
+  } catch (error) {
+    console.error('Available units fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Internal server error fetching available units'
+    });
+  }
+};
+
+/**
  * 🏗️ Create new property with optional units
  */
 const createProperty = async (req, res) => {
@@ -743,6 +885,8 @@ const getPropertyWithUnits = async (client, propertyId) => {
 
 module.exports = {
   getAvailableProperties,
+  getAvailablePropertiesWithUnits,
+  getAvailableUnitsByProperty,
   createProperty,
   getMyProperties,
   toggleAvailability,

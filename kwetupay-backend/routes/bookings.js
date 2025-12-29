@@ -1,92 +1,236 @@
 const express = require('express');
 const { query, getClient } = require('../config/database');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
-const { validateBookingCreation } = require('../middleware/validation');
+const { emitToUser } = require('../services/socketService');
 
 const router = express.Router();
 
-// Create booking request for a UNIT (Tenants only)
-router.post('/', authenticateToken, authorizeRoles('tenant'), validateBookingCreation, async (req, res) => {
+// Input validation middleware
+const validateBookingId = (req, res, next) => {
+  const { bookingId } = req.params;
+  if (bookingId && isNaN(parseInt(bookingId))) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Invalid booking ID. Must be a valid number.'
+    });
+  }
+  next();
+};
+
+// Debug middleware
+router.use((req, res, next) => {
+  console.log('📨 Booking route hit:', req.method, req.originalUrl);
+  next();
+});
+
+// Get landlord's booking requests
+router.get('/landlord/bookings', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
+  try {
+    console.log('🏠 Fetching ALL landlord bookings for user:', req.user.user_id);
+    
+    const result = await query(
+      `SELECT 
+        b.booking_id, b.property_id, b.tenant_id, b.start_date, b.end_date,
+        b.total_rent, b.booking_status, b.special_terms, b.created_at,
+        p.title as property_title, p.address, p.city, p.property_type,
+        u.first_name as tenant_name, u.last_name as tenant_last_name,
+        u.email as tenant_email, u.phone_number as tenant_phone,
+        pu.unit_number, pu.unit_type,
+        COUNT(*) OVER() as total_count
+       FROM bookings b
+       JOIN properties p ON b.property_id = p.property_id
+       JOIN users u ON b.tenant_id = u.user_id
+       LEFT JOIN property_units pu ON b.unit_id = pu.unit_id
+       WHERE p.landlord_id = $1
+       ORDER BY b.created_at DESC`,
+      [req.user.user_id]
+    );
+
+    const bookings = result.rows.map(booking => ({
+      ...booking,
+      total_count: parseInt(booking.total_count) || result.rows.length
+    }));
+
+    res.json({
+      status: 'success',
+      data: {
+        bookings: bookings.map(({ total_count, ...booking }) => booking),
+        count: bookings.length,
+        total_count: bookings.length > 0 ? bookings[0].total_count : 0
+      }
+    });
+
+  } catch (error) {
+    console.error('Landlord bookings fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Internal server error fetching bookings'
+    });
+  }
+});
+
+// Get landlord pending requests
+router.get('/landlord-requests', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
+  try {
+    console.log('📋 Fetching landlord requests for user:', req.user.user_id);
+    
+    const result = await query(
+      `SELECT 
+        b.booking_id, b.property_id, b.tenant_id, b.start_date, b.end_date,
+        b.total_rent, b.booking_status, b.special_terms, b.created_at,
+        p.title as property_title, p.address, p.city, p.property_type,
+        u.first_name as tenant_name, u.last_name as tenant_last_name,
+        u.email as tenant_email, u.phone_number as tenant_phone,
+        pu.unit_number, pu.unit_type,
+        COUNT(*) OVER() as total_count
+       FROM bookings b
+       JOIN properties p ON b.property_id = p.property_id
+       JOIN users u ON b.tenant_id = u.user_id
+       LEFT JOIN property_units pu ON b.unit_id = pu.unit_id
+       WHERE p.landlord_id = $1 AND b.booking_status = 'pending'
+       ORDER BY b.created_at DESC`,
+      [req.user.user_id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.json({
+        status: 'success',
+        data: {
+          bookings: [],
+          count: 0,
+          total_count: 0
+        }
+      });
+    }
+
+    const bookings = result.rows.map(booking => ({
+      ...booking,
+      total_count: parseInt(booking.total_count) || result.rows.length
+    }));
+
+    res.json({
+      status: 'success',
+      data: {
+        bookings: bookings.map(({ total_count, ...booking }) => booking),
+        count: bookings.length,
+        total_count: bookings.length > 0 ? bookings[0].total_count : 0
+      }
+    });
+
+  } catch (error) {
+    console.error('Landlord requests fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Internal server error fetching landlord requests'
+    });
+  }
+});
+
+// Get tenant's booking requests
+router.get('/my-bookings', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
+  try {
+    const result = await query(
+      `SELECT 
+        b.booking_id, b.property_id, b.unit_id, b.start_date, b.end_date,
+        b.total_rent, b.booking_status, b.special_terms, b.created_at,
+        p.title as property_title, p.address, p.city, p.property_type,
+        pu.unit_number, pu.unit_type,
+        ld.first_name as landlord_name, ld.phone_number as landlord_phone,
+        COUNT(*) OVER() as total_count
+       FROM bookings b
+       JOIN properties p ON b.property_id = p.property_id
+       JOIN users ld ON p.landlord_id = ld.user_id
+       LEFT JOIN property_units pu ON b.unit_id = pu.unit_id
+       WHERE b.tenant_id = $1
+       ORDER BY b.created_at DESC`,
+      [req.user.user_id]
+    );
+
+    const bookings = result.rows.map(booking => ({
+      ...booking,
+      total_count: parseInt(booking.total_count) || 0
+    }));
+
+    res.json({
+      status: 'success',
+      data: {
+        bookings: bookings.map(({ total_count, ...booking }) => booking),
+        count: bookings.length,
+        total_count: bookings.length > 0 ? bookings[0].total_count : 0
+      }
+    });
+
+  } catch (error) {
+    console.error('My bookings fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Internal server error fetching my bookings'
+    });
+  }
+});
+
+// Create booking request
+router.post('/', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
   const client = await getClient();
   
   try {
     await client.query('BEGIN');
 
-    const { unit_id, start_date, end_date, total_rent, special_terms } = req.body;
+    const { unit_id, property_id, start_date, end_date, total_rent, special_terms } = req.body;
 
-    // Validate unit exists and is available
-    const unitCheck = await client.query(
-      `SELECT u.unit_id, u.property_id, u.status, u.rent_amount,
-              p.landlord_id, p.title as property_title
-       FROM property_units u
-       JOIN properties p ON u.property_id = p.property_id
-       WHERE u.unit_id = $1`,
-      [unit_id]
+    const propertyResult = await client.query(
+      'SELECT landlord_id FROM properties WHERE property_id = $1',
+      [property_id]
     );
 
-    if (unitCheck.rows.length === 0) {
+    if (propertyResult.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({
         status: 'error',
-        message: 'Unit not found'
+        message: 'Property not found'
       });
     }
 
-    const unit = unitCheck.rows[0];
+    const landlord_id = propertyResult.rows[0].landlord_id;
 
-    if (unit.status !== 'available') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: 'Unit is not available for booking'
-      });
-    }
-
-    // Check if unit already has pending or approved booking
-    const existingBooking = await client.query(
-      `SELECT booking_id FROM bookings 
-       WHERE unit_id = $1 AND booking_status IN ('pending', 'approved')`,
-      [unit_id]
-    );
-
-    if (existingBooking.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: 'Unit already has an active booking request'
-      });
-    }
-
-    // Calculate total rent if not provided
-    const calculatedRent = total_rent || unit.rent_amount;
-
-    // Create booking for the UNIT
     const bookingResult = await client.query(
       `INSERT INTO bookings (
-        unit_id, property_id, tenant_id, landlord_id, start_date, end_date,
+        property_id, unit_id, tenant_id, landlord_id, start_date, end_date,
         total_rent, booking_status, special_terms
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING *`,
       [
+        property_id,
         unit_id,
-        unit.property_id,
         req.user.user_id,
-        unit.landlord_id,
+        landlord_id,
         start_date,
         end_date,
-        calculatedRent,
+        total_rent,
         'pending',
-        special_terms
+        special_terms || 'No special terms provided'
       ]
     );
 
     await client.query('COMMIT');
 
+    const booking = bookingResult.rows[0];
+
+    // Notify landlord
+    emitToUser(landlord_id, 'booking:new', {
+      booking: {
+        ...booking,
+        tenant_name: `${req.user.first_name} ${req.user.last_name}`,
+        tenant_email: req.user.email,
+        tenant_phone: req.user.phone_number
+      }
+    });
+
     res.status(201).json({
       status: 'success',
-      message: 'Booking request sent successfully',
+      message: 'Booking request submitted successfully',
       data: {
-        booking: bookingResult.rows[0]
+        booking
       }
     });
 
@@ -95,100 +239,15 @@ router.post('/', authenticateToken, authorizeRoles('tenant'), validateBookingCre
     console.error('Booking creation error:', error);
     res.status(500).json({
       status: 'error',
-      message: 'Internal server error during booking creation'
+      message: 'Internal server error creating booking'
     });
   } finally {
     client.release();
   }
 });
 
-// Get tenant's bookings (showing unit details)
-router.get('/my-bookings', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
-  try {
-    const result = await query(
-      `SELECT 
-        b.booking_id, b.unit_id, b.property_id, b.start_date, b.end_date, b.total_rent,
-        b.booking_status, b.special_terms, b.created_at,
-        u.unit_number, u.unit_type, u.specifications,
-        p.title as property_title, p.address, p.city, p.property_type,
-        p.images,
-        l.first_name as landlord_name, l.phone_number as landlord_phone
-       FROM bookings b
-       JOIN property_units u ON b.unit_id = u.unit_id
-       JOIN properties p ON b.property_id = p.property_id
-       JOIN users l ON b.landlord_id = l.user_id
-       WHERE b.tenant_id = $1
-       ORDER BY b.created_at DESC`,
-      [req.user.user_id]
-    );
-
-    // Parse JSON fields
-    const bookings = result.rows.map(booking => ({
-      ...booking,
-      images: booking.images || [],
-      specifications: booking.specifications || {}
-    }));
-
-    res.json({
-      status: 'success',
-      data: {
-        bookings,
-        count: bookings.length
-      }
-    });
-
-  } catch (error) {
-    console.error('My bookings fetch error:', error);
-    res.status(500).json({
-      status: 'error',
-      message: 'Internal server error'
-    });
-  }
-});
-
-// Get landlord's booking requests for their units
-router.get('/landlord-requests', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
-  try {
-    const result = await query(
-      `SELECT 
-        b.booking_id, b.unit_id, b.property_id, b.tenant_id, b.start_date, b.end_date, 
-        b.total_rent, b.booking_status, b.special_terms, b.created_at,
-        u.unit_number, u.unit_type, u.specifications,
-        p.title as property_title, p.address, p.city,
-        t.first_name as tenant_name, t.phone_number as tenant_phone, t.email as tenant_email
-       FROM bookings b
-       JOIN property_units u ON b.unit_id = u.unit_id
-       JOIN properties p ON b.property_id = p.property_id
-       JOIN users t ON b.tenant_id = t.user_id
-       WHERE b.landlord_id = $1
-       ORDER BY b.created_at DESC`,
-      [req.user.user_id]
-    );
-
-    const bookings = result.rows.map(booking => ({
-      ...booking,
-      specifications: booking.specifications || {}
-    }));
-
-    res.json({
-      status: 'success',
-      data: {
-        bookings,
-        count: bookings.length
-      }
-    });
-
-  } catch (error) {
-    console.error('Landlord bookings fetch error:', error);
-    res.status(500).json({
-      status: 'error',
-      message: 'Internal server error'
-    });
-  }
-});
-
-// Update booking status (Landlords only) - Now updates unit status too
-router.put('/:bookingId/status', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
+// Update booking status
+router.put('/:bookingId/status', authenticateToken, authorizeRoles('landlord'), validateBookingId, async (req, res) => {
   const client = await getClient();
   
   try {
@@ -197,20 +256,20 @@ router.put('/:bookingId/status', authenticateToken, authorizeRoles('landlord'), 
     const { bookingId } = req.params;
     const { status } = req.body;
 
-    if (!['approved', 'rejected', 'cancelled'].includes(status)) {
+    const validStatuses = ['pending', 'approved', 'rejected', 'cancelled'];
+    if (!validStatuses.includes(status)) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         status: 'error',
-        message: 'Invalid status. Must be: approved, rejected, or cancelled'
+        message: 'Invalid status. Must be: pending, approved, rejected, or cancelled'
       });
     }
 
-    // Verify the booking belongs to the landlord
     const bookingCheck = await client.query(
-      `SELECT b.booking_id, b.unit_id, b.property_id, b.booking_status 
+      `SELECT b.booking_id, b.tenant_id, b.landlord_id 
        FROM bookings b
        WHERE b.booking_id = $1 AND b.landlord_id = $2`,
-      [bookingId, req.user.user_id]
+      [parseInt(bookingId), req.user.user_id]
     );
 
     if (bookingCheck.rows.length === 0) {
@@ -223,143 +282,82 @@ router.put('/:bookingId/status', authenticateToken, authorizeRoles('landlord'), 
 
     const booking = bookingCheck.rows[0];
 
-    // Update booking status
-    const bookingResult = await client.query(
-      'UPDATE bookings SET booking_status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *',
-      [status, bookingId]
-    );
-
-    // Update unit status based on booking status
-    let unitStatus = 'available';
-    if (status === 'approved') {
-      unitStatus = 'occupied';
-    } else if (status === 'rejected' || status === 'cancelled') {
-      unitStatus = 'available';
-    }
-
     await client.query(
-      'UPDATE property_units SET status = $1, updated_at = NOW() WHERE unit_id = $2',
-      [unitStatus, booking.unit_id]
+      'UPDATE bookings SET booking_status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *',
+      [status, parseInt(bookingId)]
     );
 
-    // If approved, create lease
-    if (status === 'approved') {
-      const leaseResult = await client.query(
-        `INSERT INTO leases (
-          booking_id, unit_id, lease_number, start_date, end_date, monthly_rent, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING *`,
-        [
-          bookingId,
-          booking.unit_id,
-          `LEASE-${Date.now()}`,
-          bookingResult.rows[0].start_date,
-          bookingResult.rows[0].end_date,
-          bookingResult.rows[0].total_rent,
-          'active'
-        ]
-      );
+    await client.query('COMMIT');
 
-      await client.query('COMMIT');
+    // Notify tenant
+    emitToUser(booking.tenant_id, 'booking:updated', {
+      booking_id: booking.booking_id,
+      status: status,
+      message: `Your booking request has been ${status}`
+    });
 
-      res.json({
-        status: 'success',
-        message: 'Booking approved and lease created successfully',
-        data: {
-          booking: bookingResult.rows[0],
-          lease: leaseResult.rows[0],
-          unit_status: unitStatus
-        }
-      });
-    } else {
-      await client.query('COMMIT');
-
-      res.json({
-        status: 'success',
-        message: `Booking ${status} successfully`,
-        data: {
-          booking: bookingResult.rows[0],
-          unit_status: unitStatus
-        }
-      });
-    }
+    res.json({
+      status: 'success',
+      message: `Booking ${status} successfully`,
+      data: {
+        booking: bookingCheck.rows[0]
+      }
+    });
 
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Booking status update error:', error);
     res.status(500).json({
       status: 'error',
-      message: 'Internal server error'
+      message: 'Internal server error updating booking status'
     });
   } finally {
     client.release();
   }
 });
 
-// Cancel booking (Tenants only)
-router.put('/:bookingId/cancel', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
-  const client = await getClient();
-  
+// Get booking by ID
+router.get('/:bookingId', authenticateToken, validateBookingId, async (req, res) => {
   try {
-    await client.query('BEGIN');
-
     const { bookingId } = req.params;
 
-    // Verify the booking belongs to the tenant
-    const bookingCheck = await client.query(
-      'SELECT booking_id, unit_id, booking_status FROM bookings WHERE booking_id = $1 AND tenant_id = $2',
-      [bookingId, req.user.user_id]
+    const result = await query(
+      `SELECT 
+        b.*,
+        p.title as property_title, p.address, p.city, p.property_type,
+        u.first_name as tenant_name, u.last_name as tenant_last_name,
+        u.email as tenant_email, u.phone_number as tenant_phone,
+        pu.unit_number, pu.unit_type,
+        ld.first_name as landlord_name, ld.phone_number as landlord_phone
+       FROM bookings b
+       JOIN properties p ON b.property_id = p.property_id
+       JOIN users u ON b.tenant_id = u.user_id
+       JOIN users ld ON b.landlord_id = ld.user_id
+       LEFT JOIN property_units pu ON b.unit_id = pu.unit_id
+       WHERE b.booking_id = $1 AND (b.tenant_id = $2 OR b.landlord_id = $2)`,
+      [parseInt(bookingId), req.user.user_id]
     );
 
-    if (bookingCheck.rows.length === 0) {
-      await client.query('ROLLBACK');
+    if (result.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
-        message: 'Booking not found or access denied'
+        message: 'Booking not found'
       });
     }
-
-    const booking = bookingCheck.rows[0];
-
-    if (booking.booking_status !== 'pending') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: 'Only pending bookings can be cancelled'
-      });
-    }
-
-    // Update booking status to cancelled
-    const result = await client.query(
-      'UPDATE bookings SET booking_status = $1, updated_at = NOW() WHERE booking_id = $2 RETURNING *',
-      ['cancelled', bookingId]
-    );
-
-    // Mark unit as available again
-    await client.query(
-      'UPDATE property_units SET status = $1, updated_at = NOW() WHERE unit_id = $2',
-      ['available', booking.unit_id]
-    );
-
-    await client.query('COMMIT');
 
     res.json({
       status: 'success',
-      message: 'Booking cancelled successfully',
       data: {
         booking: result.rows[0]
       }
     });
 
   } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('Booking cancellation error:', error);
+    console.error('Booking fetch error:', error);
     res.status(500).json({
       status: 'error',
-      message: 'Internal server error'
+      message: 'Internal server error fetching booking'
     });
-  } finally {
-    client.release();
   }
 });
 

@@ -12,46 +12,40 @@ router.post('/', authenticateToken, async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    const { unit_id, issue_type, title, description, urgency, preferred_date } = req.body;
+    const { property_id, title, description, urgency } = req.body;
 
-    // Verify tenant has access to this unit
-    const unitCheck = await client.query(
-      `SELECT u.unit_id, u.property_id, p.landlord_id, p.title as property_title,
-              u.unit_number, b.tenant_id
-       FROM property_units u
-       JOIN properties p ON u.property_id = p.property_id
-       JOIN bookings b ON u.unit_id = b.unit_id
-       WHERE u.unit_id = $1 AND b.tenant_id = $2 AND b.booking_status = 'approved'`,
-      [unit_id, req.user.user_id]
+    // Verify tenant has access to this property through a booking
+    const propertyCheck = await client.query(
+      `SELECT p.property_id, p.landlord_id, p.title as property_title,
+              b.tenant_id
+       FROM properties p
+       JOIN bookings b ON p.property_id = b.property_id
+       WHERE p.property_id = $1 AND b.tenant_id = $2 AND b.booking_status = 'approved'`,
+      [property_id, req.user.user_id]
     );
 
-    if (unitCheck.rows.length === 0) {
+    if (propertyCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(403).json({
         status: 'error',
-        message: 'Unit not found or access denied'
+        message: 'Property not found or access denied'
       });
     }
 
-    const unit = unitCheck.rows[0];
+    const property = propertyCheck.rows[0];
 
-    // Create maintenance request
+    // Create maintenance request - USING CORRECT COLUMN NAMES
     const requestResult = await client.query(
       `INSERT INTO maintenance_requests (
-        unit_id, property_id, tenant_id, landlord_id, issue_type, title, 
-        description, urgency, preferred_date, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        property_id, tenant_id, title, description, urgency, status
+      ) VALUES ($1, $2, $3, $4, $5, $6)
       RETURNING *`,
       [
-        unit_id,
-        unit.property_id,
+        property_id,
         req.user.user_id,
-        unit.landlord_id,
-        issue_type,
         title,
         description,
         urgency || 'medium',
-        preferred_date,
         'pending'
       ]
     );
@@ -61,12 +55,11 @@ router.post('/', authenticateToken, async (req, res) => {
     const maintenanceRequest = requestResult.rows[0];
 
     // Notify landlord in real-time
-    emitToUser(unit.landlord_id, 'maintenance:new', {
+    emitToUser(property.landlord_id, 'maintenance:new', {
       request: {
         ...maintenanceRequest,
         tenant_name: `${req.user.first_name} ${req.user.last_name}`,
-        property_title: unit.property_title,
-        unit_number: unit.unit_number
+        property_title: property.property_title
       }
     });
 
@@ -95,16 +88,13 @@ router.get('/my-requests', authenticateToken, async (req, res) => {
   try {
     const result = await query(
       `SELECT 
-        mr.request_id, mr.issue_type, mr.title, mr.description, mr.urgency,
-        mr.preferred_date, mr.status, mr.created_at, mr.updated_at,
-        mr.landlord_notes, mr.resolution_date,
-        u.unit_number,
+        mr.request_id, mr.title, mr.description, mr.urgency,
+        mr.status, mr.created_at,
         p.title as property_title, p.address, p.city,
         ld.first_name as landlord_name, ld.phone_number as landlord_phone
        FROM maintenance_requests mr
-       JOIN property_units u ON mr.unit_id = u.unit_id
        JOIN properties p ON mr.property_id = p.property_id
-       JOIN users ld ON mr.landlord_id = ld.user_id
+       JOIN users ld ON p.landlord_id = ld.user_id
        WHERE mr.tenant_id = $1
        ORDER BY mr.created_at DESC`,
       [req.user.user_id]
@@ -132,18 +122,15 @@ router.get('/landlord/requests', authenticateToken, async (req, res) => {
   try {
     const result = await query(
       `SELECT 
-        mr.request_id, mr.issue_type, mr.title, mr.description, mr.urgency,
-        mr.preferred_date, mr.status, mr.created_at, mr.updated_at,
-        mr.landlord_notes, mr.resolution_date,
-        u.unit_number,
+        mr.request_id, mr.title, mr.description, mr.urgency,
+        mr.status, mr.created_at,
         p.title as property_title, p.address, p.city,
         t.first_name as tenant_name, t.last_name as tenant_last_name, 
         t.phone_number as tenant_phone, t.email as tenant_email
        FROM maintenance_requests mr
-       JOIN property_units u ON mr.unit_id = u.unit_id
        JOIN properties p ON mr.property_id = p.property_id
        JOIN users t ON mr.tenant_id = t.user_id
-       WHERE mr.landlord_id = $1
+       WHERE p.landlord_id = $1  -- Use p.landlord_id instead of mr.landlord_id
        ORDER BY 
          CASE mr.urgency 
            WHEN 'high' THEN 1
@@ -191,9 +178,12 @@ router.put('/:requestId/status', authenticateToken, async (req, res) => {
       });
     }
 
-    // Verify request belongs to landlord
+    // Verify request belongs to landlord's property
     const requestCheck = await client.query(
-      'SELECT request_id, tenant_id FROM maintenance_requests WHERE request_id = $1 AND landlord_id = $2',
+      `SELECT mr.request_id, mr.tenant_id 
+       FROM maintenance_requests mr
+       JOIN properties p ON mr.property_id = p.property_id
+       WHERE mr.request_id = $1 AND p.landlord_id = $2`,
       [requestId, req.user.user_id]
     );
 
@@ -215,15 +205,15 @@ router.put('/:requestId/status', authenticateToken, async (req, res) => {
     }
 
     if (status === 'completed') {
-      updateData.resolution_date = new Date();
+      updateData.completed_date = new Date();
     }
 
     const result = await client.query(
       `UPDATE maintenance_requests 
-       SET status = $1, landlord_notes = $2, resolution_date = $3, updated_at = $4
-       WHERE request_id = $5
+       SET status = $1, landlord_notes = $2, completed_date = $3
+       WHERE request_id = $4
        RETURNING *`,
-      [updateData.status, updateData.landlord_notes, updateData.resolution_date, updateData.updated_at, requestId]
+      [updateData.status, updateData.landlord_notes, updateData.completed_date, requestId]
     );
 
     await client.query('COMMIT');
@@ -264,17 +254,15 @@ router.get('/:requestId', authenticateToken, async (req, res) => {
     const result = await query(
       `SELECT 
         mr.*,
-        u.unit_number,
         p.title as property_title, p.address, p.city,
         t.first_name as tenant_name, t.last_name as tenant_last_name, 
         t.phone_number as tenant_phone, t.email as tenant_email,
         ld.first_name as landlord_name, ld.phone_number as landlord_phone
        FROM maintenance_requests mr
-       JOIN property_units u ON mr.unit_id = u.unit_id
        JOIN properties p ON mr.property_id = p.property_id
        JOIN users t ON mr.tenant_id = t.user_id
-       JOIN users ld ON mr.landlord_id = ld.user_id
-       WHERE mr.request_id = $1 AND (mr.tenant_id = $2 OR mr.landlord_id = $2)`,
+       JOIN users ld ON p.landlord_id = ld.user_id
+       WHERE mr.request_id = $1 AND (mr.tenant_id = $2 OR p.landlord_id = $2)`,
       [requestId, req.user.user_id]
     );
 

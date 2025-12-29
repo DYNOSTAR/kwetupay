@@ -5,352 +5,392 @@ const { emitToUser } = require('../services/socketService');
 
 const router = express.Router();
 
-// Get tenant's payment history
-router.get('/my-payments', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
+// Input validation middleware
+const validateBookingId = (req, res, next) => {
+  const { bookingId } = req.params;
+  if (bookingId && isNaN(parseInt(bookingId))) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Invalid booking ID. Must be a valid number.'
+    });
+  }
+  next();
+};
+
+// Get payment details for approved booking
+router.get('/booking/:bookingId/details', authenticateToken, authorizeRoles('tenant'), validateBookingId, async (req, res) => {
   try {
+    const { bookingId } = req.params;
+
+    // Get booking details with unit and property info
     const result = await query(
       `SELECT 
-        p.payment_id, p.lease_id, p.amount, p.payment_method, p.status,
-        p.payment_date, p.created_at,
-        l.lease_number,
-        pu.unit_number,
-        pr.title as property_title,
-        m.mpesa_code, m.phone_number
-       FROM payments p
-       JOIN leases l ON p.lease_id = l.lease_id
-       JOIN bookings b ON l.booking_id = b.booking_id
-       JOIN property_units pu ON b.unit_id = pu.unit_id
-       JOIN properties pr ON b.property_id = pr.property_id
-       LEFT JOIN mpesa_transactions m ON p.payment_id = m.payment_id
-       WHERE b.tenant_id = $1
-       ORDER BY p.created_at DESC`,
-      [req.user.user_id]
+        b.booking_id,
+        b.unit_id,
+        b.total_rent as monthly_rent,
+        b.special_terms,
+        u.unit_number,
+        u.unit_type,
+        u.specifications,
+        p.title as property_title,
+        p.address,
+        p.city,
+        ld.first_name as landlord_name,
+        ld.phone_number as landlord_phone
+       FROM bookings b
+       JOIN property_units u ON b.unit_id = u.unit_id
+       JOIN properties p ON u.property_id = p.property_id
+       JOIN users ld ON p.landlord_id = ld.user_id
+       WHERE b.booking_id = $1 AND b.tenant_id = $2 AND b.booking_status = 'approved'`,
+      [parseInt(bookingId), req.user.user_id]
     );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Approved booking not found or access denied'
+      });
+    }
+
+    const booking = result.rows[0];
+    const monthlyRent = parseFloat(booking.monthly_rent);
+    const securityDeposit = monthlyRent; // Deposit equals one month's rent
+    const totalAmount = monthlyRent + securityDeposit;
+
+    const paymentDetails = {
+      booking_id: booking.booking_id,
+      property_title: booking.property_title,
+      unit_info: `Unit ${booking.unit_number} - ${booking.unit_type}`,
+      address: booking.address,
+      city: booking.city,
+      landlord_name: booking.landlord_name,
+      breakdown: {
+        monthly_rent: monthlyRent,
+        security_deposit: securityDeposit,
+        total_amount: totalAmount
+      },
+      due_date: new Date().toISOString().split('T')[0], // Payment due immediately
+      payment_types: [
+        {
+          type: 'rent',
+          amount: monthlyRent,
+          description: 'First month rent'
+        },
+        {
+          type: 'deposit',
+          amount: securityDeposit,
+          description: 'Security deposit (refundable)'
+        }
+      ]
+    };
 
     res.json({
       status: 'success',
       data: {
-        payments: result.rows,
-        count: result.rows.length
+        payment_details: paymentDetails
       }
     });
 
   } catch (error) {
-    console.error('My payments fetch error:', error);
+    console.error('Payment details fetch error:', error);
     res.status(500).json({
       status: 'error',
-      message: 'Internal server error'
+      message: 'Failed to fetch payment details'
     });
   }
 });
 
-// Get landlord's payment history
-router.get('/landlord/payments', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
-  try {
-    const result = await query(
-      `SELECT 
-        p.payment_id, p.lease_id, p.amount, p.payment_method, p.status,
-        p.payment_date, p.created_at,
-        l.lease_number,
-        pu.unit_number,
-        pr.title as property_title,
-        u.first_name as tenant_name, u.phone_number as tenant_phone,
-        m.mpesa_code, m.phone_number
-       FROM payments p
-       JOIN leases l ON p.lease_id = l.lease_id
-       JOIN bookings b ON l.booking_id = b.booking_id
-       JOIN property_units pu ON b.unit_id = pu.unit_id
-       JOIN properties pr ON b.property_id = pr.property_id
-       JOIN users u ON b.tenant_id = u.user_id
-       LEFT JOIN mpesa_transactions m ON p.payment_id = m.payment_id
-       WHERE pr.landlord_id = $1
-       ORDER BY p.created_at DESC`,
-      [req.user.user_id]
-    );
-
-    res.json({
-      status: 'success',
-      data: {
-        payments: result.rows,
-        count: result.rows.length
-      }
-    });
-
-  } catch (error) {
-    console.error('Landlord payments fetch error:', error);
-    res.status(500).json({
-      status: 'error',
-      message: 'Internal server error'
-    });
-  }
-});
-
-// Initiate M-Pesa payment
-router.post('/mpesa', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
+// Process payment for approved booking
+router.post('/booking/:bookingId/process', authenticateToken, authorizeRoles('tenant'), validateBookingId, async (req, res) => {
   const client = await getClient();
   
   try {
     await client.query('BEGIN');
 
-    const { lease_id, amount, phone_number } = req.body;
+    const { bookingId } = req.params;
+    const { 
+      payment_method, 
+      transaction_id, 
+      phone_number, 
+      mpesa_code 
+    } = req.body;
 
-    // Validate lease exists and belongs to tenant
-    const leaseCheck = await client.query(
-      `SELECT l.lease_id, l.monthly_rent, b.tenant_id, b.unit_id, b.property_id,
-              pr.landlord_id, pr.title as property_title,
-              u.first_name as tenant_name
-       FROM leases l
-       JOIN bookings b ON l.booking_id = b.booking_id
-       JOIN properties pr ON b.property_id = pr.property_id
-       JOIN users u ON b.tenant_id = u.user_id
-       WHERE l.lease_id = $1 AND b.tenant_id = $2`,
-      [lease_id, req.user.user_id]
+    console.log('💰 Processing payment for booking:', bookingId);
+
+    // Verify booking exists and is approved
+    const bookingCheck = await client.query(
+      `SELECT b.*, u.unit_number, p.title as property_title, p.landlord_id
+       FROM bookings b
+       JOIN property_units u ON b.unit_id = u.unit_id
+       JOIN properties p ON u.property_id = p.property_id
+       WHERE b.booking_id = $1 AND b.tenant_id = $2 AND b.booking_status = 'approved'`,
+      [parseInt(bookingId), req.user.user_id]
     );
 
-    if (leaseCheck.rows.length === 0) {
+    if (bookingCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({
         status: 'error',
-        message: 'Lease not found or access denied'
+        message: 'Approved booking not found or access denied'
       });
     }
 
-    const lease = leaseCheck.rows[0];
+    const booking = bookingCheck.rows[0];
+    const monthlyRent = parseFloat(booking.total_rent);
+    const securityDeposit = monthlyRent; // Deposit equals one month's rent
+    const totalAmount = monthlyRent + securityDeposit;
 
-    // Validate amount is at least monthly rent
-    if (parseFloat(amount) < lease.monthly_rent) {
+    // Check if unit is already occupied
+    const unitCheck = await client.query(
+      'SELECT is_occupied FROM property_units WHERE unit_id = $1',
+      [booking.unit_id]
+    );
+    
+    if (unitCheck.rows.length > 0 && unitCheck.rows[0].is_occupied) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         status: 'error',
-        message: `Payment amount must be at least ${lease.monthly_rent}`
+        message: 'This unit is already occupied'
       });
     }
 
-    // Create payment record
-    const paymentResult = await client.query(
-      `INSERT INTO payments (lease_id, amount, payment_method, status)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [lease_id, amount, 'mpesa', 'pending']
+    // Generate lease number
+    const leaseNumber = 'LEASE-' + Date.now();
+
+    // Create lease first
+    const leaseResult = await client.query(
+      `INSERT INTO leases (
+        booking_id, 
+        lease_number, 
+        start_date, 
+        end_date, 
+        monthly_rent, 
+        security_deposit,
+        status,
+        terms
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING *`,
+      [
+        parseInt(bookingId),
+        leaseNumber,
+        booking.start_date,
+        booking.end_date,
+        monthlyRent,
+        securityDeposit,
+        'active',
+        booking.special_terms || 'Standard lease terms apply'
+      ]
     );
 
-    // Create M-Pesa transaction record
-    const mpesaResult = await client.query(
-      `INSERT INTO mpesa_transactions (payment_id, phone_number, amount, status)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [paymentResult.rows[0].payment_id, phone_number, amount, 'initiated']
+    const lease = leaseResult.rows[0];
+
+    // Create payment records for rent and deposit
+    const rentPaymentResult = await client.query(
+      `INSERT INTO payments (
+        lease_id,
+        booking_id,
+        tenant_id,
+        amount,
+        payment_method,
+        transaction_id,
+        payment_type,
+        description,
+        status,
+        due_date,
+        payment_date
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      RETURNING *`,
+      [
+        lease.lease_id,
+        parseInt(bookingId),
+        req.user.user_id,
+        monthlyRent,
+        payment_method || 'mpesa',
+        transaction_id,
+        'rent',
+        'First month rent payment',
+        'completed',
+        new Date(),
+        new Date()
+      ]
     );
 
-    // In a real implementation, you would call M-Pesa API here
-    // For demo purposes, we'll simulate the payment
-    const mpesaResponse = await simulateMpesaPayment({
-      phone_number,
-      amount,
-      payment_id: paymentResult.rows[0].payment_id
-    });
+    const depositPaymentResult = await client.query(
+      `INSERT INTO payments (
+        lease_id,
+        booking_id,
+        tenant_id,
+        amount,
+        payment_method,
+        transaction_id,
+        payment_type,
+        description,
+        status,
+        due_date,
+        payment_date
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      RETURNING *`,
+      [
+        lease.lease_id,
+        parseInt(bookingId),
+        req.user.user_id,
+        securityDeposit,
+        payment_method || 'mpesa',
+        transaction_id,
+        'deposit',
+        'Security deposit payment',
+        'completed',
+        new Date(),
+        new Date()
+      ]
+    );
 
-    await client.query('COMMIT');
-
-    res.json({
-      status: 'success',
-      message: 'M-Pesa payment initiated successfully',
-      data: {
-        payment: paymentResult.rows[0],
-        mpesa_transaction: mpesaResult.rows[0],
-        mpesa_response: mpesaResponse
-      }
-    });
-
-  } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('M-Pesa payment initiation error:', error);
-    res.status(500).json({
-      status: 'error',
-      message: 'Internal server error during payment initiation'
-    });
-  } finally {
-    client.release();
-  }
-});
-
-// M-Pesa webhook for payment confirmation
-router.post('/mpesa-webhook', async (req, res) => {
-  const client = await getClient();
-  
-  try {
-    await client.query('BEGIN');
-
-    const webhookData = req.body;
-    
-    // Parse M-Pesa callback data (simplified for demo)
-    const {
-      TransactionType,
-      TransID,
-      TransTime,
-      TransAmount,
-      BusinessShortCode,
-      BillRefNumber,
-      MSISDN,
-      FirstName,
-      MiddleName,
-      LastName
-    } = webhookData;
-
-    // In real implementation, you would:
-    // 1. Verify the webhook is from M-Pesa
-    // 2. Extract payment reference from BillRefNumber
-    // 3. Update payment status
-
-    // For demo, we'll simulate successful payment
-    if (TransID && parseFloat(TransAmount) > 0) {
-      // Find payment by some reference (in real app, use BillRefNumber)
-      const paymentResult = await client.query(
-        `SELECT p.payment_id, p.lease_id, b.unit_id, b.property_id, pr.landlord_id
-         FROM payments p
-         JOIN leases l ON p.lease_id = l.lease_id
-         JOIN bookings b ON l.booking_id = b.booking_id
-         JOIN properties pr ON b.property_id = pr.property_id
-         WHERE p.status = 'pending'
-         LIMIT 1`
+    // Store M-Pesa transaction if provided
+    if (mpesa_code && phone_number) {
+      await client.query(
+        `INSERT INTO mpesa_transactions (
+          payment_id,
+          mpesa_code,
+          phone_number
+        ) VALUES ($1, $2, $3)`,
+        [rentPaymentResult.rows[0].payment_id, mpesa_code, phone_number]
       );
-
-      if (paymentResult.rows.length > 0) {
-        const payment = paymentResult.rows[0];
-
-        // Update payment status to completed
-        await client.query(
-          'UPDATE payments SET status = $1, payment_date = NOW() WHERE payment_id = $2',
-          ['completed', payment.payment_id]
-        );
-
-        // Update M-Pesa transaction
-        await client.query(
-          `UPDATE mpesa_transactions 
-           SET mpesa_code = $1, status = 'completed', completed_at = NOW()
-           WHERE payment_id = $2`,
-          [TransID, payment.payment_id]
-        );
-
-        // Mark unit as occupied (automatically when payment is completed)
-        await client.query(
-          'UPDATE property_units SET status = $1, updated_at = NOW() WHERE unit_id = $2',
-          ['occupied', payment.unit_id]
-        );
-
-        // Notify landlord about successful payment
-        emitToUser(payment.landlord_id, 'payment:completed', {
-          payment_id: payment.payment_id,
-          amount: TransAmount,
-          property_id: payment.property_id,
-          unit_id: payment.unit_id,
-          message: `Tenant has successfully paid KES ${TransAmount}`
-        });
-
-        await client.query('COMMIT');
-
-        return res.json({
-          ResultCode: 0,
-          ResultDesc: "Success"
-        });
-      }
     }
 
-    await client.query('ROLLBACK');
-    
-    res.json({
-      ResultCode: 1,
-      ResultDesc: "Failed"
-    });
-
-  } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('M-Pesa webhook error:', error);
-    res.json({
-      ResultCode: 1,
-      ResultDesc: "Failed"
-    });
-  } finally {
-    client.release();
-  }
-});
-
-// Simulate M-Pesa payment (for demo purposes)
-const simulateMpesaPayment = async (paymentData) => {
-  // In real implementation, this would call Safaricom M-Pesa API
-  // For demo, we'll simulate the response
-  
-  return {
-    ConversationID: `CONV_${Date.now()}`,
-    OriginatorConversationID: `ORG_${Date.now()}`,
-    ResponseCode: "0",
-    ResponseDescription: "Accept the service request successfully.",
-    CustomerMessage: "Success. Request accepted for processing"
-  };
-};
-
-// Manual payment confirmation (for testing)
-router.post('/confirm-payment/:paymentId', authenticateToken, authorizeRoles('landlord'), async (req, res) => {
-  const client = await getClient();
-  
-  try {
-    await client.query('BEGIN');
-
-    const { paymentId } = req.params;
-
-    // Verify payment exists and belongs to landlord's property
-    const paymentCheck = await client.query(
-      `SELECT p.payment_id, p.lease_id, b.unit_id, b.property_id, pr.landlord_id
-       FROM payments p
-       JOIN leases l ON p.lease_id = l.lease_id
-       JOIN bookings b ON l.booking_id = b.booking_id
-       JOIN properties pr ON b.property_id = pr.property_id
-       WHERE p.payment_id = $1 AND pr.landlord_id = $2`,
-      [paymentId, req.user.user_id]
-    );
-
-    if (paymentCheck.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: 'Payment not found or access denied'
-      });
-    }
-
-    const payment = paymentCheck.rows[0];
-
-    // Update payment status
+    // Update booking status to 'paid'
     await client.query(
-      'UPDATE payments SET status = $1, payment_date = NOW() WHERE payment_id = $2',
-      ['completed', paymentId]
+      'UPDATE bookings SET booking_status = $1, updated_at = NOW() WHERE booking_id = $2',
+      ['paid', parseInt(bookingId)]
     );
 
     // Mark unit as occupied
     await client.query(
-      'UPDATE property_units SET status = $1, updated_at = NOW() WHERE unit_id = $2',
-      ['occupied', payment.unit_id]
+      'UPDATE property_units SET is_occupied = true WHERE unit_id = $1',
+      [booking.unit_id]
     );
 
     await client.query('COMMIT');
 
+    const rentPayment = rentPaymentResult.rows[0];
+    const depositPayment = depositPaymentResult.rows[0];
+
+    console.log('✅ Payment processed successfully for lease:', lease.lease_id);
+
+    // Notify landlord
+    emitToUser(booking.landlord_id, 'booking:paid', {
+      booking_id: booking.booking_id,
+      lease_id: lease.lease_id,
+      tenant_name: `${req.user.first_name} ${req.user.last_name}`,
+      amount: totalAmount,
+      message: 'Booking has been paid and lease activated'
+    });
+
+    // Notify tenant
+    emitToUser(req.user.user_id, 'payment:completed', {
+      lease_id: lease.lease_id,
+      amount: totalAmount,
+      lease_number: lease.lease_number,
+      message: 'Payment completed successfully. Your lease is now active.'
+    });
+
     res.json({
       status: 'success',
-      message: 'Payment confirmed and unit marked as occupied',
+      message: 'Payment processed successfully and lease created',
       data: {
-        payment_id: paymentId,
-        unit_status: 'occupied'
+        lease: {
+          ...lease,
+          lease_number: lease.lease_number
+        },
+        payments: {
+          rent: rentPayment,
+          deposit: depositPayment
+        },
+        total_paid: totalAmount,
+        next_steps: [
+          'Your lease agreement is now active',
+          'You can move in on the start date',
+          'Security deposit will be refunded at lease end',
+          'View your lease details in the My Leases section'
+        ]
       }
     });
 
   } catch (error) {
     await client.query('ROLLBACK');
-    console.error('Payment confirmation error:', error);
+    console.error('Payment processing error:', error);
     res.status(500).json({
       status: 'error',
-      message: 'Internal server error'
+      message: 'Failed to process payment',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
   } finally {
     client.release();
+  }
+});
+
+// Get approved bookings ready for payment
+router.get('/approved-bookings', authenticateToken, authorizeRoles('tenant'), async (req, res) => {
+  try {
+    const result = await query(
+      `SELECT 
+        b.booking_id,
+        b.unit_id,
+        b.start_date,
+        b.end_date,
+        b.total_rent as monthly_rent,
+        b.special_terms,
+        b.created_at,
+        u.unit_number,
+        u.unit_type,
+        u.specifications,
+        p.title as property_title,
+        p.address,
+        p.city,
+        ld.first_name as landlord_name,
+        ld.phone_number as landlord_phone
+       FROM bookings b
+       JOIN property_units u ON b.unit_id = u.unit_id
+       JOIN properties p ON u.property_id = p.property_id
+       JOIN users ld ON p.landlord_id = ld.user_id
+       WHERE b.tenant_id = $1 AND b.booking_status = 'approved'
+       ORDER BY b.created_at DESC`,
+      [req.user.user_id]
+    );
+
+    // Calculate payment amounts for each approved booking
+    const bookings = result.rows.map(booking => {
+      const monthlyRent = parseFloat(booking.monthly_rent);
+      const securityDeposit = monthlyRent;
+      const totalAmount = monthlyRent + securityDeposit;
+
+      return {
+        ...booking,
+        payment_required: {
+          monthly_rent: monthlyRent,
+          security_deposit: securityDeposit,
+          total_amount: totalAmount,
+          breakdown: [
+            { type: 'rent', amount: monthlyRent, description: 'First month rent' },
+            { type: 'deposit', amount: securityDeposit, description: 'Security deposit' }
+          ]
+        }
+      };
+    });
+
+    res.json({
+      status: 'success',
+      data: {
+        bookings,
+        count: bookings.length
+      }
+    });
+
+  } catch (error) {
+    console.error('Approved bookings fetch error:', error);
+    res.status(500).json({
+      status: 'error',
+      message: 'Failed to fetch approved bookings'
+    });
   }
 });
 
